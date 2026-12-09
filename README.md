@@ -73,7 +73,8 @@ CGTAGTACA	GTGTAGTCAGTA	my-sample-1
 #barcode	name
 GTCAGACTGTGTACA	my-sample-1
 ```
-Note: barcode and adapter sequences must be provided as a single sequence.
+Note: barcode and adapter sequences must be provided as a single sequence, and the 
+examples given here are nonsense and should not actually be used!
 
 ### Running lpdemux
 
