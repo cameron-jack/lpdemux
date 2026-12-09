@@ -15,16 +15,16 @@ each sample. These are comprised of a 10 base barcode and 30 base common adapter
 each end of a read. Because of the free ligation approach, this results in the following 
 paired combinations being possible for sample sequence:
 
-i5 --- rc(i7)
-i7 --- rc(i5)
-i5 --- rc(i5)
-i7 --- rc(i7)
+- i5 --- rc(i7)
+- i7 --- rc(i5)
+- i5 --- rc(i5)
+- i7 --- rc(i7)
 
 additionally, the following single-end sequences are possible:
-i7 --- none
-i5 --- none
-none --- rc(i7)
-none --- rc(i5)
+- i7 --- none
+- i5 --- none
+- none --- rc(i7)
+- none --- rc(i5)
 
 These should present as ~75% dual barcoding, ~15% single barcoding. The remaining 10% of 
 reads will appear with a mix of no barcodes, disallowed barcode combinations (barcode 
@@ -41,16 +41,18 @@ allowing very reasonable recovery rates.
 # Installing lpdemux
 
 Clone the git repository:
-git clone https://github.com/cameron-jack/lpdemux.git
+`git clone https://github.com/cameron-jack/lpdemux.git`
 
 Install Cargo/Rust if not already present using the instructions here:
 https://rustup.rs/
 
 Build the executable for lpdemux:
+```bash
 cd lpdemux/
 cargo build --release
+```
 
-The binary executable can be found at: [lpdemux/]target/release/lpdemux
+The binary executable can be found at: `target/release/lpdemux`
 
 ## Usage
 
@@ -58,16 +60,19 @@ The binary executable can be found at: [lpdemux/]target/release/lpdemux
 
 Every demultiplexer requires their own format for barcode sequences, so lpdemux 
 attempts to at least keep things simple. Two formats are allowed, for dual-end or 
-single-end respectively (note: LongPlex is dual-end only). The sample name you 
-give will be used as a prefix for all demultiplexed sequence files that match 
-the given combination.
+single-end respectively (note: LongPlex is dual-end only), both tab separators. 
+The sample name you give will be used as a prefix for all demultiplexed sequence 
+files that match the given combination. All lines beginning with \# are comments 
+and will be ignored, including the header lines, which are optional but recommended.
 
-\#i5	i7	name
+```
+#i5	i7	name
 CGTAGTACA	GTGTAGTCAGTA	my-sample-1
-
-\#barcode	name
+```
+```
+#barcode	name
 GTCAGACTGTGTACA	my-sample-1
-
+```
 Note: barcode and adapter sequences must be provided as a single sequence.
 
 ### Running lpdemux
@@ -75,19 +80,19 @@ Note: barcode and adapter sequences must be provided as a single sequence.
 lpdemux is highly multithreaded and very fast. You should run a single instance of it 
 with as many threads as possible, passing all input files in one command, e.g.
 
-./lpdemux -i test1.fastq.gz test2.fastq.gz test3.fastq.gz -o my_outdir -b barcodes.txt -s -c counts.txt -f
+`./lpdemux -i test1.fastq.gz test2.fastq.gz test3.fastq.gz -o my_outdir -b barcodes.txt -s -c counts.txt -f`
 
 This will read the files test1.fastq.gz, test2.fastq.gz and test3.fastq.gz, 
 attempt to demultiplex them all using the barcodes found in barcodes.txt and output
 them to a directory called my_outdir, which it will make if required.
 
 The other options used here are:
--s Include sequences with only a single-end barcode. This is safe to do with LongPlex if all other combinations are checked first.
--c Write the counts for each observed combination of barcodes to this file. Very important for making sure the library worked
--f Detect barcode fusions, which are any of the known barcode sequences, somehow appearing between the two barcodes (actually within the space between the barcode detection windows at either end of the sequence).
+- -s Include sequences with only a single-end barcode. This is safe to do with LongPlex if all other combinations are checked first.
+- -c Write the counts for each observed combination of barcodes to this file. Very important for making sure the library worked
+- -f Detect barcode fusions, which are any of the known barcode sequences, somehow appearing between the two barcodes (actually within the space between the barcode detection windows at either end of the sequence).
 
 You can see all options and their descriptions by running:
-./lpdemux -h
+`./lpdemux -h`
 
 These allow you to adjust the discovery window size for the barcodes (default is 
 400 bases at each end), the allowable error rate (default 0.2), fusion error rate, etc.
@@ -96,6 +101,7 @@ A collection of useful summary counts is written to the screen upon completion. 
 have these written to a file instead using the -S option.
 
 e.g.
+```
 7 samples (i5 + i7), 14 distinct barcodes, 14 orientations searched per end; windows 400,400; error rate 0.2,0.2; 8 search + 7 writer threads, 1 reader(s)
 Reads processed: 100000
   Allowed, dual-end                      72236    72.2%
@@ -106,6 +112,7 @@ Reads processed: 100000
   Too short (< 100 after removal)           68     0.1%
 Fusion rate among reads with an allowed combination: 0.8%
 11635 reads were not written anywhere (use -u to keep them)
+```
 
 ## Credits
 Authors: Cameron Jack, Claude Code
