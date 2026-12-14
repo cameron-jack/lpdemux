@@ -5,6 +5,11 @@
 //!   reader threads ──► processing workers ──► writer threads
 //!   (read + gunzip)    (search, trim, count)   (sharded by file name, gzip, disk)
 //!
+//! Readers: one for the first thread plus one more for every 10 `--threads` (never more
+//! than there are input files). They draw from a shared pool of input files, and each
+//! reader fills its own read buffer (a bounded queue); every worker pulls batches from
+//! whichever reader buffer has one ready.
+//!
 //! Every stage is connected by a bounded queue, so a slow disk fills the queues and slows
 //! the readers rather than stalling the workers on each write, and fast stages are never
 //! starved. Reads travel in batches of a few thousand, each worker formats its output
@@ -31,7 +36,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A batch ends at this many reads or this many bytes, whichever comes first
 const BATCH_READS: usize = 4_000;
@@ -50,7 +55,8 @@ Allowed combinations (left end + right end, right end = reverse complement):\n  
 i5 + i5 rc, i7 + i7 rc, i5 + i7 rc, i7 + i5 rc  (both barcodes must belong to one sample)\n  \
 with --single-end also: i5 + none, i7 + none, none + i5 rc, none + i7 rc\n\
 With a 2-column file the same barcode must be found at both ends.\n\n\
-Threads: about half search reads, half write and compress files; input readers are extra.\n\
+Threads: about half search reads, half write and compress files; input readers are extra\n\
+(one, plus one more per 10 threads, up to the number of input files).\n\
 Reads are processed in parallel, so read order within an output file may differ from the input."
 )]
 struct Args {
@@ -164,6 +170,13 @@ struct Shared<'a> {
 #[derive(Default)]
 struct Stats {
     total: u64,
+    /// every base of every input read
+    total_bases: u64,
+    /// bases in the output files of allowed reads (after any barcode removal)
+    dual_bases: u64,
+    single_bases: u64,
+    /// fusion reads are written untouched, so this is their full length
+    fusion_bases: u64,
     dual: u64,
     single: u64,
     disallowed: u64,
@@ -180,6 +193,8 @@ struct Local {
     stats: Stats,
     /// per sample: dual, single, fusion
     per_sample: Vec<[u64; 3]>,
+    /// the same split, in bases written
+    per_sample_bases: Vec<[u64; 3]>,
     /// reads, and the output stem they went to
     counts: HashMap<CountKey, (u64, Option<String>)>,
     combos: HashMap<ComboKey, String>,
@@ -187,12 +202,16 @@ struct Local {
 
 impl Local {
     fn new(samples: usize) -> Self {
-        Self { stats: Stats::default(), per_sample: vec![[0; 3]; samples], counts: HashMap::new(), combos: HashMap::new() }
+        Self { stats: Stats::default(), per_sample: vec![[0; 3]; samples], per_sample_bases: vec![[0; 3]; samples], counts: HashMap::new(), combos: HashMap::new() }
     }
 
     fn merge(&mut self, o: Local) {
         let (a, b) = (&mut self.stats, o.stats);
         a.total += b.total;
+        a.total_bases += b.total_bases;
+        a.dual_bases += b.dual_bases;
+        a.single_bases += b.single_bases;
+        a.fusion_bases += b.fusion_bases;
         a.dual += b.dual;
         a.single += b.single;
         a.disallowed += b.disallowed;
@@ -202,6 +221,11 @@ impl Local {
         a.both_ends += b.both_ends;
         a.one_end += b.one_end;
         for (x, y) in self.per_sample.iter_mut().zip(o.per_sample) {
+            for k in 0..3 {
+                x[k] += y[k];
+            }
+        }
+        for (x, y) in self.per_sample_bases.iter_mut().zip(o.per_sample_bases) {
             for k in 0..3 {
                 x[k] += y[k];
             }
@@ -291,10 +315,49 @@ fn reader(files: &[PathBuf], next: &AtomicUsize, tx: Sender<ReadMsg>, abort: &At
     }
 }
 
+/// The next batch from any reader's buffer. Buffers are tried in turn (starting after the
+/// last one used, so no reader is favoured), and if all are empty this waits on all of them
+/// at once. A buffer whose reader has finished and which is empty is dropped; `None` means
+/// every reader is done.
+fn next_batch(rxs: &mut Vec<Receiver<ReadMsg>>, start: &mut usize) -> Option<ReadMsg> {
+    loop {
+        let n = rxs.len();
+        let mut finished = false;
+        for k in 0..n {
+            let i = (*start + k) % n;
+            match rxs[i].try_recv() {
+                Ok(msg) => {
+                    *start = i + 1;
+                    return Some(msg);
+                }
+                Err(flume::TryRecvError::Disconnected) => finished = true,
+                Err(flume::TryRecvError::Empty) => {}
+            }
+        }
+        if finished {
+            rxs.retain(|r| !(r.is_disconnected() && r.is_empty()));
+        }
+        if rxs.is_empty() {
+            return None;
+        }
+        let mut sel = flume::Selector::new();
+        for r in rxs.iter() {
+            sel = sel.recv(r, |res| res);
+        }
+        // The timeout is a safety net: flume's selector can miss the wake-up when the last
+        // reader closes its buffer, which would leave the worker parked forever. Messages
+        // themselves wake it immediately; the timeout only bounds the shutdown case.
+        match sel.wait_timeout(Duration::from_millis(20)) {
+            Ok(Ok(msg)) => return Some(msg),
+            _ => {} // a buffer closed, or the wait timed out: loop to re-check every buffer
+        }
+    }
+}
+
 /// Worker: search, classify and trim each read, count it, and hand the formatted output
 /// for each file to the writer that owns it.
 fn worker(
-    rx: Receiver<ReadMsg>,
+    mut rxs: Vec<Receiver<ReadMsg>>,
     writers: Vec<Sender<Chunk>>,
     mut searcher: Searcher,
     sh: &Shared,
@@ -303,7 +366,8 @@ fn worker(
     let mut buf = Vec::new();
     let mut out: HashMap<Target, Vec<u8>> = HashMap::new();
 
-    for msg in rx.iter() {
+    let mut start = 0usize;
+    while let Some(msg) = next_batch(&mut rxs, &mut start) {
         let records = match msg {
             Ok(r) => r,
             Err(e) => {
@@ -332,18 +396,30 @@ fn worker(
 
             let s = &mut local.stats;
             s.total += 1;
+            s.total_bases += rec.len() as u64;
+            let kept = (d.keep.1 - d.keep.0) as u64;
             match d.outcome {
                 Outcome::Dual => {
+                    let i = d.sample.expect("allowed reads have a sample");
                     s.dual += 1;
-                    local.per_sample[d.sample.expect("allowed reads have a sample")][0] += 1;
+                    s.dual_bases += kept;
+                    local.per_sample[i][0] += 1;
+                    local.per_sample_bases[i][0] += kept;
                 }
                 Outcome::Single => {
+                    let i = d.sample.expect("allowed reads have a sample");
                     s.single += 1;
-                    local.per_sample[d.sample.expect("allowed reads have a sample")][1] += 1;
+                    s.single_bases += kept;
+                    local.per_sample[i][1] += 1;
+                    local.per_sample_bases[i][1] += kept;
                 }
                 Outcome::Fusion => {
+                    let i = d.sample.expect("fusion reads have a sample");
+                    let all = rec.len() as u64; // written untouched
                     s.fusion += 1;
-                    local.per_sample[d.sample.expect("fusion reads have a sample")][2] += 1;
+                    s.fusion_bases += all;
+                    local.per_sample[i][2] += 1;
+                    local.per_sample_bases[i][2] += all;
                 }
                 Outcome::Disallowed => s.disallowed += 1,
                 Outcome::NoBarcode => s.no_barcode += 1,
@@ -403,7 +479,31 @@ fn pct(part: u64, whole: u64) -> String {
     }
 }
 
-fn human_summary(t: &Local, args: &Args, secs: f64) -> String {
+/// Per-sample recovered reads and bases (dual + single end), as a share of all input
+fn per_sample_table(t: &Local, set: &BarcodeSet) -> String {
+    let s = &t.stats;
+    let width = set.samples.iter().map(|x| x.name.len()).max().unwrap_or(6).max(6);
+    let mut text = String::from("Per sample (percentages are of all input reads / bases):\n");
+    let _ = writeln!(
+        text,
+        "  {:<w$} {:>10} {:>7} {:>14} {:>7}  {:>9} {:>9}",
+        "Sample", "Reads", "%", "Bases", "%", "Dual", "Single",
+        w = width
+    );
+    for (i, sample) in set.samples.iter().enumerate() {
+        let (p, b) = (t.per_sample[i], t.per_sample_bases[i]);
+        let (reads, bases) = (p[0] + p[1], b[0] + b[1]);
+        let _ = writeln!(
+            text,
+            "  {:<w$} {:>10} {:>7} {:>14} {:>7}  {:>9} {:>9}",
+            sample.name, reads, pct(reads, s.total), bases, pct(bases, s.total_bases), p[0], p[1],
+            w = width
+        );
+    }
+    text
+}
+
+fn human_summary(t: &Local, set: &BarcodeSet, args: &Args, secs: f64) -> String {
     let s = &t.stats;
     let mut text = String::new();
     let line = |text: &mut String, label: &str, n: u64| {
@@ -414,6 +514,7 @@ fn human_summary(t: &Local, args: &Args, secs: f64) -> String {
         line(&mut text, "Barcodes at both ends", s.both_ends);
         line(&mut text, "Barcode at one end only", s.one_end);
         line(&mut text, "No barcode found", s.no_barcode);
+        let _ = writeln!(text, "  {:<34}{:>14}", "Bases processed (all reads)", s.total_bases);
     } else {
         line(&mut text, "Allowed, dual-end", s.dual);
         line(&mut text, &format!("Allowed, single-end{}", if args.single_end { "" } else { " (off: -s)" }), s.single);
@@ -423,6 +524,12 @@ fn human_summary(t: &Local, args: &Args, secs: f64) -> String {
         }
         line(&mut text, "No barcode found", s.no_barcode);
         line(&mut text, &format!("Too short (< {} after removal)", args.min_length), s.too_short);
+        let _ = writeln!(text, "Recovered (allowed reads written to samples; fusions are not recovered):");
+        let (rr, rb) = (s.dual + s.single, s.dual_bases + s.single_bases);
+        let _ = writeln!(text, "  {:<34}{:>14}  {:>7}", "Recovered reads", rr, pct(rr, s.total));
+        let _ = writeln!(text, "  {:<34}{:>14}  {:>7}", "Recovered bases", rb, pct(rb, s.total_bases));
+        let _ = writeln!(text, "  {:<34}{:>14}", "Bases processed (all reads)", s.total_bases);
+        text.push_str(&per_sample_table(t, set));
         if args.fusion {
             let allowed = s.dual + s.single + s.fusion + s.too_short;
             let _ = writeln!(text, "Fusion rate among reads with an allowed combination: {}", pct(s.fusion, allowed));
@@ -462,10 +569,23 @@ fn stats_file_text(t: &Local, set: &BarcodeSet, args: &Args) -> String {
         row("fusions", s.fusion);
         row("no_barcode", s.no_barcode);
         row("too_short", s.too_short);
-        text.push_str("#sample\tdual_end\tsingle_end\tfusions\n");
+        let (rr, rb) = (s.dual + s.single, s.dual_bases + s.single_bases);
+        row("bases_total", s.total_bases);
+        row("reads_recovered", rr);
+        row("bases_recovered", rb);
+        row("fusion_bases", s.fusion_bases);
+        let p2 = |part: u64, whole: u64| if whole == 0 { "NA".to_string() } else { format!("{:.2}", 100.0 * part as f64 / whole as f64) };
+        let _ = writeln!(text, "reads_recovered_percent\t{}", p2(rr, s.total));
+        let _ = writeln!(text, "bases_recovered_percent\t{}", p2(rb, s.total_bases));
+        text.push_str("#sample\tdual_end\tsingle_end\tfusions\trecovered_reads\trecovered_reads_percent\trecovered_bases\trecovered_bases_percent\tfusion_bases\n");
         for (i, sample) in set.samples.iter().enumerate() {
-            let p = t.per_sample[i];
-            let _ = writeln!(text, "{}\t{}\t{}\t{}", sample.name, p[0], p[1], p[2]);
+            let (p, b) = (t.per_sample[i], t.per_sample_bases[i]);
+            let (reads, bases) = (p[0] + p[1], b[0] + b[1]);
+            let _ = writeln!(
+                text,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                sample.name, p[0], p[1], p[2], reads, p2(reads, s.total), bases, p2(bases, s.total_bases), b[2]
+            );
         }
     }
     text
@@ -542,8 +662,11 @@ fn run(args: Args) -> Result<(), String> {
     // about half search, half write (ReadChop's split); readers are extra
     let workers = threads.div_ceil(2);
     let writers = (threads - workers).max(1);
-    let readers = args.inputs.len().min(threads.div_ceil(4).clamp(1, 4));
+    // one reader, plus another for every 10 threads; more readers than files would sit idle
+    let readers = args.inputs.len().min(1 + threads / 10).max(1);
     let queue = workers * 2 + 2;
+    // each reader has its own buffer; together they hold about one queue's worth of batches
+    let buffer = queue.div_ceil(readers).max(2);
     let gz = !args.uncompress;
 
     let set = barcodes::load(&args.barcodes)?;
@@ -586,7 +709,13 @@ fn run(args: Args) -> Result<(), String> {
     };
 
     let (mut totals, error) = std::thread::scope(|scope| {
-        let (tx_read, rx_read) = flume::bounded::<ReadMsg>(queue);
+        let mut read_tx = Vec::new();
+        let mut read_rx = Vec::new();
+        for _ in 0..readers {
+            let (tx, rx) = flume::bounded::<ReadMsg>(buffer);
+            read_tx.push(tx);
+            read_rx.push(rx);
+        }
 
         let mut writer_tx = Vec::new();
         let mut writer_handles = Vec::new();
@@ -600,19 +729,18 @@ fn run(args: Args) -> Result<(), String> {
 
         let mut worker_handles = Vec::new();
         for _ in 0..workers {
-            let (rx, wtx, searcher, shared) = (rx_read.clone(), writer_tx.clone(), proto.clone(), &shared);
+            let (rx, wtx, searcher, shared) = (read_rx.clone(), writer_tx.clone(), proto.clone(), &shared);
             worker_handles.push(scope.spawn(move || worker(rx, wtx, searcher, shared)));
         }
         // only the threads hold queue ends now, so each queue closes when its producers finish
-        drop(rx_read);
+        drop(read_rx);
         drop(writer_tx);
 
         let mut reader_handles = Vec::new();
-        for _ in 0..readers {
-            let (tx, files, next, abort) = (tx_read.clone(), &args.inputs, &next_file, &abort);
+        for tx in read_tx {
+            let (files, next, abort) = (&args.inputs, &next_file, &abort);
             reader_handles.push(scope.spawn(move || reader(files, next, tx, abort)));
         }
-        drop(tx_read);
 
         for h in reader_handles {
             h.join().expect("reader thread panicked");
@@ -662,7 +790,7 @@ fn run(args: Args) -> Result<(), String> {
     if let Some(path) = &args.stats_file {
         write_text(path, &stats_file_text(&totals, &set, &args))?;
     }
-    eprintln!("{}", human_summary(&totals, &args, start.elapsed().as_secs_f64()));
+    eprintln!("{}", human_summary(&totals, &set, &args, start.elapsed().as_secs_f64()));
     Ok(())
 }
 
