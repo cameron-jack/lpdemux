@@ -20,6 +20,7 @@
 
 mod barcodes;
 mod fastq;
+mod inputs;
 mod output;
 mod search;
 
@@ -60,7 +61,8 @@ Threads: about half search reads, half write and compress files; input readers a
 Reads are processed in parallel, so read order within an output file may differ from the input."
 )]
 struct Args {
-    /// Input FASTQ / FASTQ.GZ files
+    /// Input FASTQ / FASTQ.GZ files, directories (their .fastq/.fq/.fastq.gz/.fq.gz files, not
+    /// searched recursively) or wildcard patterns such as 'reads/*.fq.gz'
     #[arg(short, long, num_args = 1.., required = true, value_name = "FILE")]
     inputs: Vec<PathBuf>,
 
@@ -635,8 +637,9 @@ fn two<T: Copy>(values: &[T], what: &str) -> Result<(T, T), String> {
     }
 }
 
-fn run(args: Args) -> Result<(), String> {
+fn run(mut args: Args) -> Result<(), String> {
     let start = Instant::now();
+    args.inputs = inputs::expand(&args.inputs)?;
     let (window_left, window_right) = two(&args.window, "--window")?;
     let (error_left, error_right) = two(&args.error_rate, "--error-rate")?;
     if window_left == 0 && window_right == 0 {
@@ -682,12 +685,12 @@ fn run(args: Args) -> Result<(), String> {
     let proto = Searcher::new(&set, cfg, error_left, error_right, args.fusion_error_rate);
     eprintln!(
         "{} samples ({}), {} distinct barcodes, {} orientations searched per end; windows {},{}; error rate {},{}; \
-         {} search + {} writer threads, {} reader(s)",
+         {} search + {} writer threads, {} reader(s); {} input file(s)",
         set.samples.len(),
         if set.dual_index { "i5 + i7" } else { "single barcode" },
         set.seqs.len(),
         proto.patterns_per_end(),
-        window_left, window_right, error_left, error_right, workers, writers, readers
+        window_left, window_right, error_left, error_right, workers, writers, readers, args.inputs.len()
     );
 
     fastq::check_readable(&args.inputs)?;
