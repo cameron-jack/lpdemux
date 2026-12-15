@@ -78,10 +78,25 @@ examples given here are nonsense and should not actually be used!
 
 ### Running lpdemux
 
-lpdemux is highly multithreaded and very fast. You should run a single instance of it 
-with as many threads as possible, passing all input files in one command, e.g.
+lpdemux is highly multithreaded and very fast. You should run a single instance of it,
+passing all input files in one command, and set the number of threads for each stage:
 
-`./lpdemux -i test1.fastq.gz test2.fastq.gz test3.fastq.gz -o my_outdir -b barcodes.txt -s -c counts.txt -f`
+- --readers N  threads that read and decompress input files
+- --workers N  threads that search, classify and trim reads
+- --writers N  threads that compress and write output files
+
+Each defaults to 1 (the minimum), which is slow, so set these to suit your machine.
+Workers and writers are the main speed controls; a reader per input file is plenty.
+
+At the end of each run, lpdemux reports how much of each stage's thread time was spent
+waiting on the others: readers blocked because the input buffers were full, workers waiting
+for input or blocked on full writer queues, and writers sitting idle. The stage that waited
+least is reported as the busiest stage, which is the likely bottleneck. Add threads there
+first. The same figures are written to the -S stats file.
+
+An example command:
+
+`./lpdemux -i test1.fastq.gz test2.fastq.gz test3.fastq.gz -o my_outdir -b barcodes.txt -s -c counts.txt -f --readers 2 --workers 8 --writers 7`
 
 This will read the files test1.fastq.gz, test2.fastq.gz and test3.fastq.gz, 
 attempt to demultiplex them all using the barcodes found in barcodes.txt and output

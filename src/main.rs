@@ -5,18 +5,24 @@
 //!   reader threads ──► processing workers ──► writer threads
 //!   (read + gunzip)    (search, trim, count)   (sharded by file name, gzip, disk)
 //!
-//! Readers: one for the first thread plus one more for every 10 `--threads` (never more
-//! than there are input files). They draw from a shared pool of input files, and each
-//! reader fills its own read buffer (a bounded queue); every worker pulls batches from
-//! whichever reader buffer has one ready.
+//! The size of each pool is set separately with `--readers`, `--workers` and `--writers`
+//! (each at least 1, default 1), and the values are used exactly as given.
+//!
+//! Readers draw from a shared pool of input files, and each reader fills its own read
+//! buffer (a bounded queue); every worker pulls batches from whichever reader buffer has
+//! one ready. A reader that finds no file left simply exits.
 //!
 //! Every stage is connected by a bounded queue, so a slow disk fills the queues and slows
 //! the readers rather than stalling the workers on each write, and fast stages are never
 //! starved. Reads travel in batches of a few thousand, each worker formats its output
 //! per file and keeps its own statistics, and the writers do all compression.
-//! `--threads` is split about half and half between workers and writers (readers are extra,
-//! as in ReadChop). Reads are processed in parallel, so the order of reads within an output
-//! file is not guaranteed to match the input order.
+//! Reads are processed in parallel, so the order of reads within an output file is not
+//! guaranteed to match the input order.
+//!
+//! To show bottlenecks, each stage records how long its threads spend waiting on the
+//! queues: readers blocked on a full read buffer, workers waiting for input or blocked on a
+//! full writer queue, and writers idle waiting for output. The busiest stage, the one that
+//! waits least, is the likely bottleneck and is reported at the end.
 
 mod barcodes;
 mod fastq;
@@ -56,8 +62,8 @@ Allowed combinations (left end + right end, right end = reverse complement):\n  
 i5 + i5 rc, i7 + i7 rc, i5 + i7 rc, i7 + i5 rc  (both barcodes must belong to one sample)\n  \
 with --single-end also: i5 + none, i7 + none, none + i5 rc, none + i7 rc\n\
 With a 2-column file the same barcode must be found at both ends.\n\n\
-Threads: about half search reads, half write and compress files; input readers are extra\n\
-(one, plus one more per 10 threads, up to the number of input files).\n\
+Threads: --readers read and decompress input files, --workers search reads, --writers\n\
+compress and write output files. Each defaults to 1; set them to suit your machine.\n\
 Reads are processed in parallel, so read order within an output file may differ from the input."
 )]
 struct Args {
@@ -74,9 +80,17 @@ struct Args {
     #[arg(short, long, default_value = "lpdemux_out")]
     outdir: PathBuf,
 
-    /// Total threads, at least 2 (default: all available). About half search, half write
-    #[arg(short, long)]
-    threads: Option<usize>,
+    /// Reader threads: read and decompress input files (at least 1)
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    readers: usize,
+
+    /// Worker threads: search, classify and trim reads (at least 1)
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    workers: usize,
+
+    /// Writer threads: compress and write output files (at least 1)
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    writers: usize,
 
     /// Search window at each end, in bases: one value for both, or LEFT,RIGHT
     #[arg(short, long, value_delimiter = ',', default_values_t = [400usize, 400usize], value_name = "LEFT,RIGHT")]
@@ -167,6 +181,35 @@ struct Shared<'a> {
     opts: Opts,
     abort: &'a AtomicBool,
     done: &'a AtomicU64,
+    waits: &'a Waits,
+}
+
+/// Time spent by each stage, in nanoseconds summed over its threads. Each thread adds its
+/// own totals once, when it finishes, so the counters are not contended while running.
+#[derive(Default)]
+struct Waits {
+    /// lifetime of all reader threads
+    reader_total: AtomicU64,
+    /// readers blocked sending to a full read buffer (the stages after them are slower)
+    reader_blocked: AtomicU64,
+    /// lifetime of all worker threads
+    worker_total: AtomicU64,
+    /// workers waiting for a batch with every read buffer empty (readers are slower)
+    worker_starved: AtomicU64,
+    /// workers blocked sending to a full writer queue (writers are slower)
+    worker_blocked: AtomicU64,
+    /// lifetime of all writer threads
+    writer_total: AtomicU64,
+    /// writers waiting for output with an empty queue (more writers than needed)
+    writer_idle: AtomicU64,
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn add_time(counter: &AtomicU64, d: Duration) {
+    counter.fetch_add(nanos(d), Ordering::Relaxed);
 }
 
 #[derive(Default)]
@@ -280,8 +323,17 @@ fn target_of(d: &Decision, opts: Opts) -> Option<(Target, bool)> {
 // Pipeline stages
 // ---------------------------------------------------------------------------
 
-/// Reader: takes the next unread input file, then feeds its batches into the queue
-fn reader(files: &[PathBuf], next: &AtomicUsize, tx: Sender<ReadMsg>, abort: &AtomicBool) {
+/// Reader thread: runs `read_files` and records how long it was blocked on a full buffer
+fn reader(files: &[PathBuf], next: &AtomicUsize, tx: Sender<ReadMsg>, abort: &AtomicBool, waits: &Waits) {
+    let start = Instant::now();
+    let mut blocked = Duration::ZERO;
+    read_files(files, next, tx, abort, &mut blocked);
+    add_time(&waits.reader_blocked, blocked);
+    add_time(&waits.reader_total, start.elapsed());
+}
+
+/// Takes the next unread input file, then feeds its batches into the queue
+fn read_files(files: &[PathBuf], next: &AtomicUsize, tx: Sender<ReadMsg>, abort: &AtomicBool, blocked: &mut Duration) {
     loop {
         if abort.load(Ordering::Relaxed) {
             return;
@@ -304,7 +356,10 @@ fn reader(files: &[PathBuf], next: &AtomicUsize, tx: Sender<ReadMsg>, abort: &At
             match file.next_batch(BATCH_READS, BATCH_BYTES) {
                 Ok(batch) if batch.is_empty() => break,
                 Ok(batch) => {
-                    if tx.send(Ok(batch)).is_err() {
+                    let t = Instant::now();
+                    let sent = tx.send(Ok(batch));
+                    *blocked += t.elapsed();
+                    if sent.is_err() {
                         return; // no workers left
                     }
                 }
@@ -356,20 +411,37 @@ fn next_batch(rxs: &mut Vec<Receiver<ReadMsg>>, start: &mut usize) -> Option<Rea
     }
 }
 
-/// Worker: search, classify and trim each read, count it, and hand the formatted output
-/// for each file to the writer that owns it.
-fn worker(
+/// Worker thread: runs `work` and records how long it waited for input and on the writers
+fn worker(rxs: Vec<Receiver<ReadMsg>>, writers: Vec<Sender<Chunk>>, searcher: Searcher, sh: &Shared) -> Result<Local, String> {
+    let start = Instant::now();
+    let (mut starved, mut blocked) = (Duration::ZERO, Duration::ZERO);
+    let result = work(rxs, writers, searcher, sh, &mut starved, &mut blocked);
+    add_time(&sh.waits.worker_starved, starved);
+    add_time(&sh.waits.worker_blocked, blocked);
+    add_time(&sh.waits.worker_total, start.elapsed());
+    result
+}
+
+/// Search, classify and trim each read, count it, and hand the formatted output for each
+/// file to the writer that owns it.
+fn work(
     mut rxs: Vec<Receiver<ReadMsg>>,
     writers: Vec<Sender<Chunk>>,
     mut searcher: Searcher,
     sh: &Shared,
+    starved: &mut Duration,
+    blocked: &mut Duration,
 ) -> Result<Local, String> {
     let mut local = Local::new(sh.set.samples.len());
     let mut buf = Vec::new();
     let mut out: HashMap<Target, Vec<u8>> = HashMap::new();
 
     let mut start = 0usize;
-    while let Some(msg) = next_batch(&mut rxs, &mut start) {
+    loop {
+        let t = Instant::now();
+        let msg = next_batch(&mut rxs, &mut start);
+        *starved += t.elapsed();
+        let Some(msg) = msg else { break };
         let records = match msg {
             Ok(r) => r,
             Err(e) => {
@@ -440,7 +512,10 @@ fn worker(
         for (t, data) in out.drain() {
             let stem = stem_of(t, sh.stems, &mut local.combos, sh.set);
             let writer = &writers[output::shard(&stem, writers.len())];
-            if writer.send(Chunk { stem, data }).is_err() {
+            let t = Instant::now();
+            let sent = writer.send(Chunk { stem, data });
+            *blocked += t.elapsed();
+            if sent.is_err() {
                 // A writer only stops early when the run is already aborting; the real cause
                 // is reported by whoever raised `abort`, so this is a silent stop (empty message).
                 let already = sh.abort.swap(true, Ordering::Relaxed);
@@ -481,6 +556,67 @@ fn pct(part: u64, whole: u64) -> String {
     }
 }
 
+/// `part` as a fraction of `total`; `None` if the stage recorded no time
+fn frac(part: &AtomicU64, total: &AtomicU64) -> Option<f64> {
+    let t = total.load(Ordering::Relaxed);
+    (t > 0).then(|| (part.load(Ordering::Relaxed) as f64 / t as f64).clamp(0.0, 1.0))
+}
+
+/// Waiting time of each stage as a fraction of its thread time
+struct WaitShares {
+    reader_blocked: Option<f64>,
+    worker_starved: Option<f64>,
+    worker_blocked: Option<f64>,
+    writer_idle: Option<f64>,
+}
+
+impl WaitShares {
+    fn of(w: &Waits) -> Self {
+        Self {
+            reader_blocked: frac(&w.reader_blocked, &w.reader_total),
+            worker_starved: frac(&w.worker_starved, &w.worker_total),
+            worker_blocked: frac(&w.worker_blocked, &w.worker_total),
+            writer_idle: frac(&w.writer_idle, &w.writer_total),
+        }
+    }
+
+    /// The busiest stage (the one that waited least): (name, busy fraction, advice)
+    fn bottleneck(&self) -> Option<(&'static str, f64, &'static str)> {
+        let worker_wait = self.worker_starved.zip(self.worker_blocked).map(|(a, b)| a + b);
+        [
+            ("readers", self.reader_blocked, "try more --readers (only helps with several input files)"),
+            ("workers", worker_wait, "try more --workers"),
+            ("writers", self.writer_idle, "try more --writers, or --uncompress"),
+        ]
+        .into_iter()
+        .filter_map(|(name, wait, advice)| wait.map(|w| (name, (1.0 - w).clamp(0.0, 1.0), advice)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+}
+
+fn pct_of(f: Option<f64>, digits: usize, missing: &str) -> String {
+    f.map(|f| format!("{:.*}", digits, 100.0 * f)).unwrap_or_else(|| missing.to_string())
+}
+
+/// Thread waiting summary for the screen
+fn wait_summary(w: &Waits) -> String {
+    let s = WaitShares::of(w);
+    let p = |f: Option<f64>| pct_of(f, 1, "-") + if f.is_some() { "%" } else { "" };
+    let mut text = String::from("Thread waiting (share of each stage's thread time):\n");
+    for (label, f) in [
+        ("Readers blocked, input buffers full", s.reader_blocked),
+        ("Workers waiting for input", s.worker_starved),
+        ("Workers blocked, writer queues full", s.worker_blocked),
+        ("Writers idle, waiting for output", s.writer_idle),
+    ] {
+        let _ = writeln!(text, "  {:<34}{:>10}", label, p(f));
+    }
+    if let Some((name, busy, advice)) = s.bottleneck() {
+        let _ = writeln!(text, "Busiest stage: {} ({:.1}% busy), the likely bottleneck; {}", name, 100.0 * busy, advice);
+    }
+    text
+}
+
 /// Per-sample recovered reads and bases (dual + single end), as a share of all input
 fn per_sample_table(t: &Local, set: &BarcodeSet) -> String {
     let s = &t.stats;
@@ -505,7 +641,7 @@ fn per_sample_table(t: &Local, set: &BarcodeSet) -> String {
     text
 }
 
-fn human_summary(t: &Local, set: &BarcodeSet, args: &Args, secs: f64) -> String {
+fn human_summary(t: &Local, set: &BarcodeSet, args: &Args, waits: &Waits, secs: f64) -> String {
     let s = &t.stats;
     let mut text = String::new();
     let line = |text: &mut String, label: &str, n: u64| {
@@ -543,6 +679,7 @@ fn human_summary(t: &Local, set: &BarcodeSet, args: &Args, secs: f64) -> String 
             }
         }
     }
+    text.push_str(&wait_summary(waits));
     let _ = write!(
         text,
         "Done in {:.1} s ({:.0} reads/s). Output written to {}",
@@ -553,13 +690,23 @@ fn human_summary(t: &Local, set: &BarcodeSet, args: &Args, secs: f64) -> String 
     text
 }
 
-fn stats_file_text(t: &Local, set: &BarcodeSet, args: &Args) -> String {
+fn stats_file_text(t: &Local, set: &BarcodeSet, args: &Args, waits: &Waits) -> String {
     let s = &t.stats;
     let mut text = String::from("#lpdemux statistics\n");
+    let _ = writeln!(text, "reads_total\t{}", s.total);
+    let w = WaitShares::of(waits);
+    for (key, f) in [
+        ("reader_blocked_percent", w.reader_blocked),
+        ("worker_starved_percent", w.worker_starved),
+        ("worker_blocked_percent", w.worker_blocked),
+        ("writer_idle_percent", w.writer_idle),
+    ] {
+        let _ = writeln!(text, "{}\t{}", key, pct_of(f, 2, "NA"));
+    }
+    let _ = writeln!(text, "busiest_stage\t{}", w.bottleneck().map(|b| b.0).unwrap_or("NA"));
     let mut row = |k: &str, v: u64| {
         let _ = writeln!(text, "{}\t{}", k, v);
     };
-    row("reads_total", s.total);
     if args.everything {
         row("barcodes_both_ends", s.both_ends);
         row("barcode_one_end", s.one_end);
@@ -657,16 +804,8 @@ fn run(mut args: Args) -> Result<(), String> {
     if args.min_length == 0 {
         return Err("--min-length must be at least 1".to_string());
     }
-    let threads = match args.threads {
-        Some(t) if t < 2 => return Err("--threads must be at least 2".to_string()),
-        Some(t) => t,
-        None => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2),
-    };
-    // about half search, half write (ReadChop's split); readers are extra
-    let workers = threads.div_ceil(2);
-    let writers = (threads - workers).max(1);
-    // one reader, plus another for every 10 threads; more readers than files would sit idle
-    let readers = args.inputs.len().min(1 + threads / 10).max(1);
+    // used exactly as given; clap has already rejected values below 1
+    let (readers, workers, writers) = (args.readers, args.workers, args.writers);
     let queue = workers * 2 + 2;
     // each reader has its own buffer; together they hold about one queue's worth of batches
     let buffer = queue.div_ceil(readers).max(2);
@@ -703,12 +842,14 @@ fn run(mut args: Args) -> Result<(), String> {
     let abort = AtomicBool::new(false);
     let done = AtomicU64::new(0);
     let next_file = AtomicUsize::new(0);
+    let waits = Waits::default();
     let shared = Shared {
         set: &set,
         stems: &stems,
         opts: Opts { unassigned: args.unassigned || args.everything },
         abort: &abort,
         done: &done,
+        waits: &waits,
     };
 
     let (mut totals, error) = std::thread::scope(|scope| {
@@ -726,8 +867,10 @@ fn run(mut args: Args) -> Result<(), String> {
             let (tx, rx) = flume::bounded::<Chunk>(queue);
             writer_tx.push(tx);
             let dir = args.outdir.clone();
-            let abort = &abort;
-            writer_handles.push(scope.spawn(move || output::run_writer(rx, dir, gz, abort)));
+            let (abort, waits) = (&abort, &waits);
+            writer_handles.push(scope.spawn(move || {
+                output::run_writer(rx, dir, gz, abort, &waits.writer_idle, &waits.writer_total)
+            }));
         }
 
         let mut worker_handles = Vec::new();
@@ -741,8 +884,8 @@ fn run(mut args: Args) -> Result<(), String> {
 
         let mut reader_handles = Vec::new();
         for tx in read_tx {
-            let (files, next, abort) = (&args.inputs, &next_file, &abort);
-            reader_handles.push(scope.spawn(move || reader(files, next, tx, abort)));
+            let (files, next, abort, waits) = (&args.inputs, &next_file, &abort, &waits);
+            reader_handles.push(scope.spawn(move || reader(files, next, tx, abort, waits)));
         }
 
         for h in reader_handles {
@@ -791,9 +934,9 @@ fn run(mut args: Args) -> Result<(), String> {
         write_text(path, &counts_file_text(&totals, &set, gz))?;
     }
     if let Some(path) = &args.stats_file {
-        write_text(path, &stats_file_text(&totals, &set, &args))?;
+        write_text(path, &stats_file_text(&totals, &set, &args, &waits))?;
     }
-    eprintln!("{}", human_summary(&totals, &set, &args, start.elapsed().as_secs_f64()));
+    eprintln!("{}", human_summary(&totals, &set, &args, &waits, start.elapsed().as_secs_f64()));
     Ok(())
 }
 

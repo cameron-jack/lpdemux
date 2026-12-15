@@ -10,7 +10,8 @@ use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Files each writer keeps open at once (as ReadChop). The oldest is closed when another is
 /// needed and re-opened in append mode later; concatenated gzip members are valid gzip.
@@ -64,27 +65,46 @@ impl Sink {
 }
 
 /// Receive chunks until the channel closes, writing each to its file. On error the shared
-/// `abort` flag is raised so the rest of the pipeline stops promptly.
+/// `abort` flag is raised so the rest of the pipeline stops promptly. The time spent waiting
+/// for chunks is added to `idle`, and the thread's lifetime to `total`, in nanoseconds.
 pub fn run_writer(
     rx: flume::Receiver<Chunk>,
     dir: PathBuf,
     gz: bool,
     abort: &AtomicBool,
+    idle: &AtomicU64,
+    total: &AtomicU64,
 ) -> Result<(), String> {
-    let result = write_loop(&rx, &dir, gz, abort);
+    let start = Instant::now();
+    let mut waited = Duration::ZERO;
+    let result = write_loop(&rx, &dir, gz, abort, &mut waited);
     if result.is_err() {
         abort.store(true, Ordering::Relaxed);
     }
+    let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+    idle.fetch_add(ns(waited), Ordering::Relaxed);
+    total.fetch_add(ns(start.elapsed()), Ordering::Relaxed);
     result
 }
 
-fn write_loop(rx: &flume::Receiver<Chunk>, dir: &PathBuf, gz: bool, abort: &AtomicBool) -> Result<(), String> {
+fn write_loop(
+    rx: &flume::Receiver<Chunk>,
+    dir: &PathBuf,
+    gz: bool,
+    abort: &AtomicBool,
+    waited: &mut Duration,
+) -> Result<(), String> {
     let mut open: HashMap<String, Sink> = HashMap::new();
     let mut order: VecDeque<String> = VecDeque::new(); // open files, oldest first
     let mut created: HashSet<String> = HashSet::new();
     let err = |what: &str, stem: &str, e: io::Error| format!("{} {}: {}", what, file_name(stem, gz), e);
 
-    for chunk in rx.iter() {
+    loop {
+        let t = Instant::now();
+        let next = rx.recv();
+        *waited += t.elapsed();
+        let Ok(chunk) = next else { break }; // every worker has finished
+
         if abort.load(Ordering::Relaxed) {
             break;
         }
