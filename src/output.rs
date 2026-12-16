@@ -1,24 +1,27 @@
-//! Writer threads. As in ReadChop, output is sharded by file name: every file belongs to
-//! exactly one writer thread, which owns its file handles and does the compression, so
-//! processing workers never wait on disk or on gzip.
+//! Output files. Any pool thread can stage, compress or write any file:
+//!
+//! * Formatted reads for a file are added to its staging buffer. Once that holds
+//!   `stage_bytes`, the thread that filled it takes the contents and compresses them as one
+//!   complete gzip member, outside any lock, so many threads can compress the same file at once.
+//! * Compressed blocks are appended to the file by one thread at a time (the scheduler
+//!   ensures this). Concatenated gzip members are valid gzip, so a file is simply a run of
+//!   blocks.
+//!
+//! Files are numbered in the order they are first used; the number is what the scheduler
+//! tracks.
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::hash::{Hash, Hasher};
-use std::io::{self, BufWriter, Write};
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Files each writer keeps open at once (as ReadChop). The oldest is closed when another is
-/// needed and re-opened in append mode later; concatenated gzip members are valid gzip.
+/// Files kept open at once (as ReadChop). The least recently written is closed when another
+/// is needed and re-opened in append mode later.
 const MAX_OPEN_FILES: usize = 50;
-
-/// Buffer between the compressor and the disk, per open file
-const FILE_BUFFER: usize = 256 << 10;
 
 /// Gzip level. Compression is the heaviest part of writing, so this is a speed/size trade:
 /// measured on FASTQ with the zlib-rs backend, level 1 is a "quick" mode that is fast but
@@ -26,123 +29,141 @@ const FILE_BUFFER: usize = 256 << 10;
 /// less than half its time.
 const GZ_LEVEL: u32 = 3;
 
-/// A block of already-formatted FASTQ for one output file
-pub struct Chunk {
-    pub stem: String,
-    pub data: Vec<u8>,
-}
-
 pub fn file_name(stem: &str, gz: bool) -> String {
     format!("{}.{}", stem, if gz { "fastq.gz" } else { "fastq" })
 }
 
-/// Which writer thread owns this file
-pub fn shard(stem: &str, writers: usize) -> usize {
-    let mut hasher = DefaultHasher::new();
-    stem.hash(&mut hasher);
-    (hasher.finish() as usize) % writers.max(1)
+/// Lock a mutex, ignoring poisoning: a thread that panicked has already stopped the run,
+/// and the data is only used to finish or report it
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-enum Sink {
-    Plain(BufWriter<File>),
-    Gz(GzEncoder<BufWriter<File>>),
+/// One output file
+pub struct Slot {
+    pub id: usize,
+    pub stem: String,
+    /// formatted reads not yet compressed
+    stage: Mutex<Vec<u8>>,
+    /// whether the file has been created this run (later opens append)
+    created: AtomicBool,
 }
 
-impl Sink {
-    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        match self {
-            Sink::Plain(w) => w.write_all(data),
-            Sink::Gz(w) => w.write_all(data),
-        }
-    }
-
-    fn finish(self) -> io::Result<()> {
-        match self {
-            Sink::Plain(mut w) => w.flush(),
-            Sink::Gz(w) => w.finish()?.flush(),
-        }
-    }
+#[derive(Default)]
+struct Registry {
+    by_stem: HashMap<String, Arc<Slot>>,
+    all: Vec<Arc<Slot>>,
 }
 
-/// Receive chunks until the channel closes, writing each to its file. On error the shared
-/// `abort` flag is raised so the rest of the pipeline stops promptly. The time spent waiting
-/// for chunks is added to `idle`, and the thread's lifetime to `total`, in nanoseconds.
-pub fn run_writer(
-    rx: flume::Receiver<Chunk>,
+#[derive(Default)]
+struct OpenFiles {
+    handles: HashMap<usize, File>,
+    /// open files, least recently written first
+    order: VecDeque<usize>,
+}
+
+pub struct Outputs {
     dir: PathBuf,
     gz: bool,
-    abort: &AtomicBool,
-    idle: &AtomicU64,
-    total: &AtomicU64,
-) -> Result<(), String> {
-    let start = Instant::now();
-    let mut waited = Duration::ZERO;
-    let result = write_loop(&rx, &dir, gz, abort, &mut waited);
-    if result.is_err() {
-        abort.store(true, Ordering::Relaxed);
-    }
-    let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-    idle.fetch_add(ns(waited), Ordering::Relaxed);
-    total.fetch_add(ns(start.elapsed()), Ordering::Relaxed);
-    result
+    stage_bytes: usize,
+    registry: Mutex<Registry>,
+    open: Mutex<OpenFiles>,
 }
 
-fn write_loop(
-    rx: &flume::Receiver<Chunk>,
-    dir: &PathBuf,
-    gz: bool,
-    abort: &AtomicBool,
-    waited: &mut Duration,
-) -> Result<(), String> {
-    let mut open: HashMap<String, Sink> = HashMap::new();
-    let mut order: VecDeque<String> = VecDeque::new(); // open files, oldest first
-    let mut created: HashSet<String> = HashSet::new();
-    let err = |what: &str, stem: &str, e: io::Error| format!("{} {}: {}", what, file_name(stem, gz), e);
+impl Outputs {
+    pub fn new(dir: PathBuf, gz: bool, stage_bytes: usize) -> Self {
+        Self { dir, gz, stage_bytes, registry: Mutex::default(), open: Mutex::default() }
+    }
 
-    loop {
-        let t = Instant::now();
-        let next = rx.recv();
-        *waited += t.elapsed();
-        let Ok(chunk) = next else { break }; // every worker has finished
+    /// Number of output files used so far
+    pub fn len(&self) -> usize {
+        lock(&self.registry).all.len()
+    }
 
-        if abort.load(Ordering::Relaxed) {
-            break;
+    /// The file for this stem, registering it on first use
+    pub fn slot(&self, stem: &str) -> Arc<Slot> {
+        let mut reg = lock(&self.registry);
+        if let Some(s) = reg.by_stem.get(stem) {
+            return s.clone();
         }
-        if !open.contains_key(&chunk.stem) {
-            if open.len() >= MAX_OPEN_FILES {
-                if let Some(oldest) = order.pop_front() {
-                    if let Some(sink) = open.remove(&oldest) {
-                        sink.finish().map_err(|e| err("cannot finish", &oldest, e))?;
-                    }
-                }
+        let slot = Arc::new(Slot {
+            id: reg.all.len(),
+            stem: stem.to_string(),
+            stage: Mutex::new(Vec::new()),
+            created: AtomicBool::new(false),
+        });
+        reg.all.push(slot.clone());
+        reg.by_stem.insert(stem.to_string(), slot.clone());
+        slot
+    }
+
+    pub fn slot_by_id(&self, id: usize) -> Arc<Slot> {
+        lock(&self.registry).all[id].clone()
+    }
+
+    /// Add formatted reads to a file's staging buffer. If the buffer is now full, its
+    /// contents are taken and returned for compression.
+    pub fn stage(&self, slot: &Slot, mut data: Vec<u8>) -> Option<Vec<u8>> {
+        let mut stage = lock(&slot.stage);
+        if stage.is_empty() {
+            std::mem::swap(&mut *stage, &mut data); // no copy
+        } else {
+            stage.extend_from_slice(&data);
+        }
+        (stage.len() >= self.stage_bytes).then(|| std::mem::take(&mut *stage))
+    }
+
+    /// Whatever is left in a file's staging buffer (used once all reads are processed)
+    pub fn take_stage(&self, slot: &Slot) -> Vec<u8> {
+        std::mem::take(&mut *lock(&slot.stage))
+    }
+
+    /// Compress a block as one complete gzip member (or pass it through with --uncompress)
+    pub fn compress(&self, slot: &Slot, raw: Vec<u8>) -> Result<Vec<u8>, String> {
+        if !self.gz {
+            return Ok(raw);
+        }
+        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3 + 64), Compression::new(GZ_LEVEL));
+        enc.write_all(&raw)
+            .and_then(|_| enc.finish())
+            .map_err(|e| format!("cannot compress {}: {}", file_name(&slot.stem, self.gz), e))
+    }
+
+    /// Append blocks to a file. The caller must be the only thread writing this file.
+    pub fn write(&self, slot: &Slot, blocks: &[Vec<u8>]) -> Result<(), String> {
+        let name = file_name(&slot.stem, self.gz);
+        let held = {
+            let mut open = lock(&self.open);
+            let h = open.handles.remove(&slot.id);
+            if h.is_some() {
+                open.order.retain(|&i| i != slot.id);
             }
-            let path = dir.join(file_name(&chunk.stem, gz));
-            let file = if created.contains(&chunk.stem) {
-                OpenOptions::new().append(true).open(&path)
-            } else {
-                File::create(&path) // first time this run: start the file afresh
-            }
-            .map_err(|e| err("cannot open", &chunk.stem, e))?;
-            created.insert(chunk.stem.clone());
-            let buffered = BufWriter::with_capacity(FILE_BUFFER, file);
-            open.insert(
-                chunk.stem.clone(),
-                if gz {
-                    Sink::Gz(GzEncoder::new(buffered, Compression::new(GZ_LEVEL)))
+            h
+        };
+        let mut file = match held {
+            Some(f) => f,
+            None => {
+                let path = self.dir.join(&name);
+                if slot.created.swap(true, Ordering::Relaxed) {
+                    OpenOptions::new().append(true).open(&path)
                 } else {
-                    Sink::Plain(buffered)
-                },
-            );
-            order.push_back(chunk.stem.clone());
+                    File::create(&path) // first time this run: start the file afresh
+                }
+                .map_err(|e| format!("cannot open {}: {}", name, e))?
+            }
+        };
+        for block in blocks {
+            file.write_all(block).map_err(|e| format!("cannot write {}: {}", name, e))?;
         }
-        open.get_mut(&chunk.stem)
-            .expect("sink was just opened")
-            .write_all(&chunk.data)
-            .map_err(|e| err("cannot write", &chunk.stem, e))?;
+        let mut open = lock(&self.open);
+        open.handles.insert(slot.id, file);
+        open.order.push_back(slot.id);
+        while open.handles.len() > MAX_OPEN_FILES {
+            match open.order.pop_front() {
+                Some(oldest) => drop(open.handles.remove(&oldest)), // closes it
+                None => break,
+            }
+        }
+        Ok(())
     }
-
-    for (stem, sink) in open {
-        sink.finish().map_err(|e| err("cannot finish", &stem, e))?;
-    }
-    Ok(())
 }

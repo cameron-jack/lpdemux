@@ -79,24 +79,24 @@ examples given here are nonsense and should not actually be used!
 ### Running lpdemux
 
 lpdemux is highly multithreaded and very fast. You should run a single instance of it,
-passing all input files in one command, and set the number of threads for each stage:
+passing all input files in one command. `-t/--threads N` sets the number of threads
+(default: all available cores, minimum 1).
 
-- --readers N  threads that read and decompress input files
-- --workers N  threads that search, classify and trim reads
-- --writers N  threads that compress and write output files
+The threads form one adaptive pool: each thread reads and decompresses input,
+searches and trims reads, compresses output, or writes files, wherever work is piling up
+at the time. No split between reading, searching and writing needs to be chosen. Output
+for each file is compressed in independent ~1 MB gzip blocks, so even one very large
+sample is compressed on many threads. The only limit is that one input file is read by
+one thread at a time, so several input files read faster than one large one.
 
-Each defaults to 1 (the minimum), which is slow, so set these to suit your machine.
-Workers and writers are the main speed controls; a reader per input file is plenty.
-
-At the end of each run, lpdemux reports how much of each stage's thread time was spent
-waiting on the others: readers blocked because the input buffers were full, workers waiting
-for input or blocked on full writer queues, and writers sitting idle. The stage that waited
-least is reported as the busiest stage, which is the likely bottleneck. Add threads there
-first. The same figures are written to the -S stats file.
+At the end of each run, lpdemux reports how the threads spent their time: reading,
+searching, compressing, writing, and idle. It also reports how much of the idle time was
+spent waiting for input. If that is large, the run is input-bound, and more input files
+or faster storage would help. The same figures are written to the -S stats file.
 
 An example command:
 
-`./lpdemux -i test1.fastq.gz test2.fastq.gz test3.fastq.gz -o my_outdir -b barcodes.txt -s -c counts.txt -f --readers 2 --workers 8 --writers 7`
+`./lpdemux -i test1.fastq.gz test2.fastq.gz test3.fastq.gz -o my_outdir -b barcodes.txt -s -c counts.txt -f -t 16`
 
 This will read the files test1.fastq.gz, test2.fastq.gz and test3.fastq.gz, 
 attempt to demultiplex them all using the barcodes found in barcodes.txt and output
@@ -118,7 +118,7 @@ have these written to a file instead using the -S option.
 
 e.g.
 ```
-7 samples (i5 + i7), 14 distinct barcodes, 14 orientations searched per end; windows 400,400; error rate 0.2,0.2; 8 search + 7 writer threads, 1 reader(s)
+7 samples (i5 + i7), 14 distinct barcodes, 14 orientations searched per end; windows 400,400; error rate 0.2,0.2; 16 threads (adaptive); 1 input file(s)
 Reads processed: 100000
   Allowed, dual-end                      72236    72.2%
   Allowed, single-end                    15385    15.4%
