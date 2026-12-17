@@ -277,10 +277,17 @@ passed <b>{pa['reads']:,}</b> ({pct(pa['reads'])}) · failed <b>{fa['reads']:,}<
 """
 
 
+def default_output(qc_json):
+    """The input's name with its last extension (whatever it is) replaced by _report.html:
+    demux_qc.txt -> demux_qc_report.html, run.qc.json -> run.qc_report.html"""
+    return qc_json.with_name(qc_json.stem + "_report.html")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Make an HTML QC report from an lpdemux --qc-file JSON.")
     ap.add_argument("qc_json", type=Path, help="JSON written by lpdemux -Q/--qc-file")
-    ap.add_argument("-o", "--output", type=Path, help="HTML file to write (default: <qc_json stem>.html)")
+    ap.add_argument("-o", "--output", type=Path,
+                    help="HTML file to write (default: the input name without its extension, plus _report.html)")
     ap.add_argument("-t", "--title", default=None, help="report title (default: from the file name)")
     a = ap.parse_args()
 
@@ -293,9 +300,8 @@ def main():
     if d.get("version") != 1:
         sys.exit(f"error: unsupported lpdemux QC file version {d.get('version')}")
 
-    stem = a.qc_json.name.removesuffix(".json").removesuffix(".qc")
-    out = a.output or a.qc_json.with_name(stem + ".qc_report.html")
-    title = a.title or f"{stem} — lpdemux QC"
+    out = a.output or default_output(a.qc_json)
+    title = a.title or f"{a.qc_json.stem} — lpdemux QC"
     out.write_text(build(d, title), encoding="utf-8")
     print(f"wrote {out}")
 
