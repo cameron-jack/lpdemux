@@ -70,6 +70,11 @@ impl Record<'_> {
         self.seq_end - self.seq_start
     }
 
+    /// The quality line, without its newline (same length as the sequence)
+    pub fn qual(&self) -> &[u8] {
+        &self.raw[self.qual_start..self.qual_start + self.len()]
+    }
+
     /// Append the record to `out`, keeping only `keep` (start, end) of the sequence and
     /// quality. The full range appends the original four lines unchanged.
     pub fn append(&self, keep: (usize, usize), out: &mut Vec<u8>) {
@@ -199,6 +204,8 @@ mod tests {
         assert_eq!(b.len(), 2);
         let recs: Vec<Record> = b.iter().collect();
         assert_eq!(recs[0].seq(), b"ACGTAC");
+        assert_eq!(recs[0].qual(), b"IIIIII");
+        assert_eq!(recs[1].qual(), b"II");
         assert_eq!(recs[1].seq(), b"GG");
         let mut out = Vec::new();
         recs[0].append((1, 4), &mut out);

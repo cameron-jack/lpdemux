@@ -116,6 +116,12 @@ These allow you to adjust the discovery window size for the barcodes (default is
 A collection of useful summary counts is written to the screen upon completion. You can
 have these written to a file instead using the -S option.
 
+For each sample, the summary includes the N50 and the median read quality of the reads
+written to that sample's file (dual- and single-end reads, after barcode removal). A read's
+quality is the mean Phred score of its bases (Phred+33 encoding), and the median is taken
+over all of the sample's reads. Both are exact. The -S file has them as the
+recovered_n50 and recovered_median_quality columns.
+
 e.g.
 ```
 7 samples (i5 + i7), 14 distinct barcodes, 14 orientations searched per end; windows 400,400; error rate 0.2,0.2; 16 threads (adaptive); 1 input file(s)
@@ -129,6 +135,30 @@ Reads processed: 100000
 Fusion rate among reads with an allowed combination: 0.8%
 11635 reads were not written anywhere (use -u to keep them)
 ```
+
+### QC report
+
+`-Q qc.json` writes read length and mean read quality histograms to a JSON file:
+
+- **Passed reads**, per sample: reads written to a sample file, measured as written
+  (after barcode removal).
+- **Failed reads**, run-wide and per reason: disallowed combination, too short, no
+  barcode, and fusion (with -f). These are measured on the whole read.
+
+Lengths are binned on a log scale (20 bins per decade, from below 112 bp up to 89.1 kb
+and above). Mean read quality is binned in whole Phred units, from Q0 to Q40 and above.
+Each group also has its read and base counts, N50 and median read quality. -Q cannot be
+combined with --everything, because then no read is passed or failed.
+
+`scripts/lpdemux_qc_report.py` turns the JSON into a self-contained HTML report. It
+needs only the Python 3 standard library, and the HTML works offline:
+
+`python3 scripts/lpdemux_qc_report.py qc.json -o qc_report.html`
+
+The report has four heatmaps: passed read length, failed read length, passed mean read
+quality and failed mean read quality. Each has one row per group, and colour shows the
+share of that row's reads in each bin. Hover over a cell to see its read count. Summary
+and bin-count tables follow the heatmaps.
 
 ## Credits
 Authors: Cameron Jack, Claude Code

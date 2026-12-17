@@ -21,6 +21,7 @@ mod barcodes;
 mod fastq;
 mod inputs;
 mod output;
+mod qc;
 mod sched;
 mod search;
 
@@ -28,6 +29,7 @@ use barcodes::BarcodeSet;
 use clap::Parser;
 use fastq::{Batch, FastqFile};
 use output::{Outputs, Slot};
+use qc::ReadMetrics;
 use sched::{Sched, Task, Timing};
 use search::{Config, Decision, Hit, Outcome, Searcher};
 use std::collections::HashMap;
@@ -134,6 +136,12 @@ struct Args {
     #[arg(short = 'S', long, value_name = "FILE")]
     stats_file: Option<PathBuf>,
 
+    /// Write read length and mean quality histograms of passed reads (per sample) and
+    /// failed reads (per reason) to this JSON file; make a report from it with
+    /// lpdemux_qc_report.py
+    #[arg(short = 'Q', long, value_name = "FILE")]
+    qc_file: Option<PathBuf>,
+
     /// Discard reads shorter than this after barcode removal
     #[arg(short, long, default_value_t = 100)]
     min_length: usize,
@@ -178,7 +186,21 @@ struct Shared<'a> {
     done: &'a AtomicU64,
     outputs: &'a Outputs,
     inputs: &'a [PathBuf],
+    /// collect failed-read metrics for --qc-file
+    qc: bool,
 }
+
+/// Kinds of failed read, for the QC histograms: (key, label)
+const FAIL_KINDS: [(&str, &str); 4] = [
+    ("disallowed", "Disallowed combination"),
+    ("too_short", "Too short"),
+    ("no_barcode", "No barcode"),
+    ("fusion", "Fusion / chimera"),
+];
+const FAIL_DISALLOWED: usize = 0;
+const FAIL_TOO_SHORT: usize = 1;
+const FAIL_NO_BARCODE: usize = 2;
+const FAIL_FUSION: usize = 3;
 
 #[derive(Default)]
 struct Stats {
@@ -208,6 +230,11 @@ struct Local {
     per_sample: Vec<[u64; 3]>,
     /// the same split, in bases written
     per_sample_bases: Vec<[u64; 3]>,
+    /// per sample, the length and mean quality of every read written to the sample file
+    /// (dual + single end, as written); sorted by `sort_read_metrics` after merging
+    sample_reads: Vec<ReadMetrics>,
+    /// failed reads (whole read), per kind in `FAIL_KINDS`; only filled for --qc-file
+    failed_reads: [ReadMetrics; FAIL_KINDS.len()],
     /// reads, and the output stem they went to
     counts: HashMap<CountKey, (u64, Option<String>)>,
     combos: HashMap<ComboKey, String>,
@@ -215,7 +242,15 @@ struct Local {
 
 impl Local {
     fn new(samples: usize) -> Self {
-        Self { stats: Stats::default(), per_sample: vec![[0; 3]; samples], per_sample_bases: vec![[0; 3]; samples], counts: HashMap::new(), combos: HashMap::new() }
+        Self {
+            stats: Stats::default(),
+            per_sample: vec![[0; 3]; samples],
+            per_sample_bases: vec![[0; 3]; samples],
+            sample_reads: vec![ReadMetrics::default(); samples],
+            failed_reads: Default::default(),
+            counts: HashMap::new(),
+            combos: HashMap::new(),
+        }
     }
 
     fn merge(&mut self, o: Local) {
@@ -243,10 +278,23 @@ impl Local {
                 x[k] += y[k];
             }
         }
+        for (x, y) in self.sample_reads.iter_mut().zip(o.sample_reads) {
+            x.extend(y);
+        }
+        for (x, y) in self.failed_reads.iter_mut().zip(o.failed_reads) {
+            x.extend(y);
+        }
         for (key, (reads, stem)) in o.counts {
             self.counts.entry(key).or_insert((0, stem)).0 += reads;
         }
         self.combos.extend(o.combos);
+    }
+}
+
+impl Local {
+    /// Sort every group's read metrics, ready for N50, medians and histograms
+    fn sort_read_metrics(&mut self) {
+        self.sample_reads.iter_mut().chain(self.failed_reads.iter_mut()).for_each(ReadMetrics::sort);
     }
 }
 
@@ -406,6 +454,7 @@ fn process_batch(
                 s.dual_bases += kept;
                 local.per_sample[i][0] += 1;
                 local.per_sample_bases[i][0] += kept;
+                local.sample_reads[i].push(&rec.qual()[d.keep.0..d.keep.1]);
             }
             Outcome::Single => {
                 let i = d.sample.expect("allowed reads have a sample");
@@ -413,6 +462,7 @@ fn process_batch(
                 s.single_bases += kept;
                 local.per_sample[i][1] += 1;
                 local.per_sample_bases[i][1] += kept;
+                local.sample_reads[i].push(&rec.qual()[d.keep.0..d.keep.1]);
             }
             Outcome::Fusion => {
                 let i = d.sample.expect("fusion reads have a sample");
@@ -421,10 +471,28 @@ fn process_batch(
                 s.fusion_bases += all;
                 local.per_sample[i][2] += 1;
                 local.per_sample_bases[i][2] += all;
+                if sh.qc {
+                    local.failed_reads[FAIL_FUSION].push(rec.qual());
+                }
             }
-            Outcome::Disallowed => s.disallowed += 1,
-            Outcome::NoBarcode => s.no_barcode += 1,
-            Outcome::TooShort => s.too_short += 1,
+            Outcome::Disallowed => {
+                s.disallowed += 1;
+                if sh.qc {
+                    local.failed_reads[FAIL_DISALLOWED].push(rec.qual());
+                }
+            }
+            Outcome::NoBarcode => {
+                s.no_barcode += 1;
+                if sh.qc {
+                    local.failed_reads[FAIL_NO_BARCODE].push(rec.qual());
+                }
+            }
+            Outcome::TooShort => {
+                s.too_short += 1;
+                if sh.qc {
+                    local.failed_reads[FAIL_TOO_SHORT].push(rec.qual());
+                }
+            }
             Outcome::Written => {
                 if d.left.is_some() && d.right.is_some() {
                     s.both_ends += 1;
@@ -530,20 +598,25 @@ fn pool_summary(t: &Timing, threads: usize) -> String {
 fn per_sample_table(t: &Local, set: &BarcodeSet) -> String {
     let s = &t.stats;
     let width = set.samples.iter().map(|x| x.name.len()).max().unwrap_or(6).max(6);
-    let mut text = String::from("Per sample (percentages are of all input reads / bases):\n");
+    let mut text = String::from(
+        "Per sample (percentages are of all input reads / bases; N50 and median read quality are of \
+         the reads written to the sample file):\n",
+    );
     let _ = writeln!(
         text,
-        "  {:<w$} {:>10} {:>7} {:>14} {:>7}  {:>9} {:>9}",
-        "Sample", "Reads", "%", "Bases", "%", "Dual", "Single",
+        "  {:<w$} {:>10} {:>7} {:>14} {:>7}  {:>9} {:>9}  {:>8} {:>6}",
+        "Sample", "Reads", "%", "Bases", "%", "Dual", "Single", "N50", "MedQ",
         w = width
     );
     for (i, sample) in set.samples.iter().enumerate() {
         let (p, b) = (t.per_sample[i], t.per_sample_bases[i]);
         let (reads, bases) = (p[0] + p[1], b[0] + b[1]);
+        let n50 = t.sample_reads[i].n50().map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
+        let medq = t.sample_reads[i].median_quality().map(|q| format!("{:.1}", q)).unwrap_or_else(|| "-".to_string());
         let _ = writeln!(
             text,
-            "  {:<w$} {:>10} {:>7} {:>14} {:>7}  {:>9} {:>9}",
-            sample.name, reads, pct(reads, s.total), bases, pct(bases, s.total_bases), p[0], p[1],
+            "  {:<w$} {:>10} {:>7} {:>14} {:>7}  {:>9} {:>9}  {:>8} {:>6}",
+            sample.name, reads, pct(reads, s.total), bases, pct(bases, s.total_bases), p[0], p[1], n50, medq,
             w = width
         );
     }
@@ -628,14 +701,16 @@ fn stats_file_text(t: &Local, set: &BarcodeSet, args: &Args, timing: &Timing) ->
         let p2 = |part: u64, whole: u64| if whole == 0 { "NA".to_string() } else { format!("{:.2}", 100.0 * part as f64 / whole as f64) };
         let _ = writeln!(text, "reads_recovered_percent\t{}", p2(rr, s.total));
         let _ = writeln!(text, "bases_recovered_percent\t{}", p2(rb, s.total_bases));
-        text.push_str("#sample\tdual_end\tsingle_end\tfusions\trecovered_reads\trecovered_reads_percent\trecovered_bases\trecovered_bases_percent\tfusion_bases\n");
+        text.push_str("#sample\tdual_end\tsingle_end\tfusions\trecovered_reads\trecovered_reads_percent\trecovered_bases\trecovered_bases_percent\tfusion_bases\trecovered_n50\trecovered_median_quality\n");
         for (i, sample) in set.samples.iter().enumerate() {
             let (p, b) = (t.per_sample[i], t.per_sample_bases[i]);
             let (reads, bases) = (p[0] + p[1], b[0] + b[1]);
             let _ = writeln!(
                 text,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                sample.name, p[0], p[1], p[2], reads, p2(reads, s.total), bases, p2(bases, s.total_bases), b[2]
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                sample.name, p[0], p[1], p[2], reads, p2(reads, s.total), bases, p2(bases, s.total_bases), b[2],
+                t.sample_reads[i].n50().map(|v| v.to_string()).unwrap_or_else(|| "NA".to_string()),
+                t.sample_reads[i].median_quality().map(|q| format!("{:.2}", q)).unwrap_or_else(|| "NA".to_string())
             );
         }
     }
@@ -666,6 +741,44 @@ fn counts_file_text(t: &Local, set: &BarcodeSet, gz: bool) -> String {
         let _ = writeln!(text, "{}\t{}", row, reads);
     }
     text
+}
+
+/// The --qc-file JSON: bin definitions, then passed reads (all, and per sample) and failed
+/// reads (all, and per kind), each with read and base counts, N50, median read quality and
+/// the length and quality histograms
+fn qc_file_text(t: &Local, set: &BarcodeSet, args: &Args) -> String {
+    let samples: Vec<String> = set
+        .samples
+        .iter()
+        .zip(&t.sample_reads)
+        .map(|(s, m)| qc::group_json(&s.name, &s.name, m))
+        .collect();
+    // fusions only exist with --fusion
+    let kinds: Vec<usize> = (0..FAIL_KINDS.len()).filter(|&k| k != FAIL_FUSION || args.fusion).collect();
+    let failed: Vec<String> = kinds.iter().map(|&k| qc::group_json(FAIL_KINDS[k].0, FAIL_KINDS[k].1, &t.failed_reads[k])).collect();
+    let all_passed = ReadMetrics::combined(&t.sample_reads);
+    let all_failed = ReadMetrics::combined(kinds.iter().map(|&k| &t.failed_reads[k]));
+    format!(
+        "{{\"format\":\"lpdemux-qc\",\"version\":1,\
+         \"settings\":{{\"min_length\":{},\"single_end\":{},\"fusion\":{},\"retain_barcodes\":{},\"input_files\":{}}},\
+         \"definitions\":{{\"passed\":{},\"failed\":{},\"quality\":{}}},\
+         {},\
+         \"passed\":{{\"all\":{},\"samples\":[{}]}},\
+         \"failed\":{{\"all\":{},\"reasons\":[{}]}}}}\n",
+        args.min_length,
+        args.single_end,
+        args.fusion,
+        args.retain_barcodes,
+        args.inputs.len(),
+        qc::json_str("written to a sample file (dual- or single-end); length and quality as written, after barcode removal"),
+        qc::json_str("not written to a sample file (disallowed combination, too short, no barcode, fusion); whole read"),
+        qc::json_str("mean Phred score of the read's bases (Phred+33)"),
+        qc::bins_json(),
+        qc::group_json("all", "All passed reads", &all_passed),
+        samples.join(","),
+        qc::group_json("all", "All failed reads", &all_failed),
+        failed.join(",")
+    )
 }
 
 fn write_text(path: &PathBuf, text: &str) -> Result<(), String> {
@@ -702,6 +815,10 @@ fn run(mut args: Args) -> Result<(), String> {
     if args.everything && args.fusion {
         return Err("--fusion cannot be combined with --everything: --everything writes reads untrimmed \
                     and applies no acceptance rules".to_string());
+    }
+    if args.everything && args.qc_file.is_some() {
+        return Err("--qc-file cannot be combined with --everything: with --everything no read is \
+                    passed or failed".to_string());
     }
     if args.min_length == 0 {
         return Err("--min-length must be at least 1".to_string());
@@ -754,6 +871,7 @@ fn run(mut args: Args) -> Result<(), String> {
         done: &done,
         outputs: &outputs,
         inputs: &args.inputs,
+        qc: args.qc_file.is_some(),
     };
 
     let mut totals = Local::new(set.samples.len());
@@ -776,6 +894,7 @@ fn run(mut args: Args) -> Result<(), String> {
     if let Some(e) = sched.error() {
         return Err(e);
     }
+    totals.sort_read_metrics();
 
     // two different barcode combinations must not share one output file name
     let mut owners: HashMap<&String, &ComboKey> = HashMap::new();
@@ -798,6 +917,9 @@ fn run(mut args: Args) -> Result<(), String> {
     if let Some(path) = &args.stats_file {
         write_text(path, &stats_file_text(&totals, &set, &args, &timing))?;
     }
+    if let Some(path) = &args.qc_file {
+        write_text(path, &qc_file_text(&totals, &set, &args))?;
+    }
     eprintln!("{}", human_summary(&totals, &set, &args, &timing, threads, start.elapsed().as_secs_f64()));
     Ok(())
 }
@@ -809,3 +931,4 @@ fn main() {
         process::exit(1);
     }
 }
+
