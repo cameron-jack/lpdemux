@@ -118,8 +118,10 @@ have these written to a file instead using the -S option.
 
 For each sample, the summary includes the N50 and the median read quality of the reads
 written to that sample's file (dual- and single-end reads, after barcode removal). A read's
-quality is the mean Phred score of its bases (Phred+33 encoding), and the median is taken
-over all of the sample's reads. Both are exact. The -S file has them as the
+quality is the probability mean of its bases, as MinKNOW reports it: each base's Phred
+score (Phred+33 encoding) becomes an error probability, 10^(-Q/10), the probabilities are
+averaged, and the average is turned back into a Phred score. The median is taken over all
+of the sample's reads. Both are exact. The -S file has them as the
 recovered_n50 and recovered_median_quality columns.
 
 e.g.

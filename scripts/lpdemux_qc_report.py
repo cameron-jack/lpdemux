@@ -232,7 +232,7 @@ def build(d, title):
 
     s = d["settings"]
     len_note = f"Log scale, {per_dec} bins per decade; end bins hold &lt; {html.escape(len_labels[0][2:])} and {html.escape(len_labels[-1])}."
-    q_note = "Mean Phred score of each read's bases, whole-unit bins."
+    q_note = "Each read's mean quality: the Phred score of its bases' mean error probability. Whole-unit bins."
 
     ramp_light = " ".join(f"--c{i + 1}:{c};" for i, c in enumerate(RAMP))
     ramp_dark = " ".join(f"--c{i + 1}:{c};" for i, c in enumerate(reversed(RAMP)))

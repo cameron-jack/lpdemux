@@ -772,7 +772,7 @@ fn qc_file_text(t: &Local, set: &BarcodeSet, args: &Args) -> String {
         args.inputs.len(),
         qc::json_str("written to a sample file (dual- or single-end); length and quality as written, after barcode removal"),
         qc::json_str("not written to a sample file (disallowed combination, too short, no barcode, fusion); whole read"),
-        qc::json_str("mean Phred score of the read's bases (Phred+33)"),
+        qc::json_str("mean quality of the read's bases (Phred+33): the Phred score of their mean error probability"),
         qc::bins_json(),
         qc::group_json("all", "All passed reads", &all_passed),
         samples.join(","),

@@ -5,10 +5,17 @@
 //! Bins match the NBD qc_report heatmaps, so the two can be compared directly:
 //! * length: log scale, 20 bins per decade, 60 bins. Bin 0 holds reads shorter than
 //!   10^2.05 bp (112 bp), bin 59 reads of 10^4.95 bp (89.1 kb) or longer.
-//! * quality: the read's mean Phred score in whole-unit bins, Q0 (holding Q < 1) to Q40
+//! * quality: the read's mean quality in whole-unit bins, Q0 (holding Q < 1) to Q40
 //!   (holding Q >= 40).
+//!
+//! A read's mean quality is the probability mean, as MinKNOW and most ONT tools report it:
+//! each base's Phred score is turned into its error probability 10^(-Q/10), those are
+//! averaged, and the average is turned back into a Phred score. This is lower than the
+//! plain average of the Phred scores, because a few poor bases raise the read's expected
+//! error rate a lot (half Q10 and half Q30 bases gives Q13.0, not Q20).
 
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 pub const LEN_BINS: usize = 60;
 pub const LEN_PER_DECADE: u32 = 20;
@@ -23,14 +30,28 @@ fn len_edges() -> Vec<f64> {
         .collect()
 }
 
-/// Mean Phred score (Phred+33) of a read's bases, × 100 and rounded
+/// Error probability of each quality character (Phred+33): 10^(-Q/10). Characters below
+/// '!' are treated as Q0.
+static ERROR_PROB: LazyLock<[f64; 256]> = LazyLock::new(|| {
+    let mut table = [0.0; 256];
+    for (c, p) in table.iter_mut().enumerate() {
+        let q = c.saturating_sub(33) as f64;
+        *p = 10f64.powf(-q / 10.0);
+    }
+    table
+});
+
+/// Mean quality of a read's bases (Phred+33), × 100 and rounded: the Phred score of the
+/// mean error probability of its bases
 pub fn mean_quality(qual: &[u8]) -> u16 {
     if qual.is_empty() {
         return 0;
     }
-    let sum: u64 = qual.iter().map(|&q| u64::from(q.saturating_sub(33))).sum();
-    let len = qual.len() as u64;
-    u16::try_from((sum * 100 + len / 2) / len).unwrap_or(u16::MAX)
+    let table = &*ERROR_PROB;
+    let sum: f64 = qual.iter().map(|&c| table[usize::from(c)]).sum();
+    let mean_error = sum / qual.len() as f64;
+    let q = -10.0 * mean_error.log10();
+    (q * 100.0).round().clamp(0.0, f64::from(u16::MAX)) as u16
 }
 
 /// N50 of sorted (ascending) read lengths: the length L such that reads of length L or
@@ -61,7 +82,7 @@ pub fn median_quality(sorted: &[u16]) -> Option<f64> {
 #[derive(Default, Clone)]
 pub struct ReadMetrics {
     lengths: Vec<u32>,
-    /// mean base quality × 100
+    /// mean quality (probability mean) × 100
     quals: Vec<u16>,
 }
 
@@ -207,10 +228,13 @@ mod tests {
     }
 
     #[test]
-    fn mean_quality_is_the_average_phred_score() {
+    fn mean_quality_is_the_phred_score_of_the_mean_error_probability() {
         assert_eq!(mean_quality(b"IIII"), 4000); // 'I' = Q40
-        assert_eq!(mean_quality(b"!I"), 2000); // Q0 and Q40
-        assert_eq!(mean_quality(b"5?I"), 3000); // Q20, Q30, Q40
+        assert_eq!(mean_quality(b"~~"), 9300); // Q93, the highest
+        assert_eq!(mean_quality(b"!!"), 0); // Q0
+        assert_eq!(mean_quality(b"!I"), 301); // Q0 + Q40: error (1 + 0.0001) / 2 -> Q3.01
+        assert_eq!(mean_quality(b"5?I"), 2432); // Q20, Q30, Q40 -> Q24.32 (plain mean: Q30)
+        assert_eq!(mean_quality(b"+++++?????"), 1297); // half Q10, half Q30 -> Q12.97
         assert_eq!(mean_quality(b""), 0);
     }
 
